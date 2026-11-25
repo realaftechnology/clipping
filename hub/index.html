@@ -215,7 +215,7 @@ async function load() {
   D.review = D.review.concat(((D.sourcing || {}).queue || []).map(r => ({edit_id: r.id, kind: 'sourced', brand_set: SOURCING,
     hook: r.name.replace(/\.mp4$/, ''), note: r.flags.join('; '), line: r.first_line, why: r.why,
     meta: `${r.episode} · ${mins(r.duration)} · ${r.confidence}/10`, has_video: r.has_video, pending: r.pending})));
-  if (first && D.brand_sets.length) { open.add(D.brand_sets[0].id); first = false; }
+  if (first) { open.add('chief'); open.add('sourcing'); if (D.brand_sets.length) open.add(D.brand_sets[0].id); first = false; }
   top_(); ticker();
   const s = JSON.stringify([D.brand_sets, D.posts.map(p => p.platforms.map(x => x.views)), D.sourcing && [D.sourcing.held, D.sourcing.supplied, D.sourcing.working, D.sourcing.failed, D.sourcing.x]]);
   if (s !== sig) { sig = s; draw(); }  // redraw only when something changed, so the web keeps flowing
@@ -248,29 +248,82 @@ function countTo(el, to) {
   requestAnimationFrame(step);
 }
 
+// Top-down tree (Matt, 2026-11-25): the chief of staff at the top, X to its right; the sourcing agent below; tap it for
+// the 10 editor slots; tap an editor for its brand set straight below, which fans out to its platforms. Every node keeps
+// what it did before (tooltips, red path to a problem, review badges, panels); only the orientation changed.
+const TY = {chief: 90, src: 280, ed: 480, set: 660, pf: 830}, EDX = i => CX + (i - (SLOTS - 1) / 2) * 116;
 function draw() {
-  const bs = D.brand_sets, lines = [];
+  const bs = D.brand_sets, lines = [], bad = 'var(--bad)';
   edges = [];
   let g = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet"><defs>
     <radialGradient id="halo"><stop offset="0" stop-color="currentColor" style="stop-opacity:var(--glow)"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></radialGradient></defs>
     <g id="edges"></g><g id="parts"></g><g id="nodes">`;
-  for (let i = 0; i < SLOTS; i++) {
-    const ang = START() + i * 360 / SLOTS, [x, y] = pol(205, ang), b = bs[i];
+  const SO = D.sourcing || {held: 0, supplied: 0, episodes_done: 0}, X = SO.x;
+  const edBad = b => !!b.editor_issue || b.accounts.some(a => a.issue);
+  const anyEdBad = bs.some(edBad), sOwnBad = !!SO.failed;
+  const xBad = X && X.status === 'stalled', xQuiet = !X || X.status === 'not_reporting';
+  const chiefOpen = open.has('chief'), srcOpen = chiefOpen && open.has('sourcing');
+  // red marks the path to a problem: whatever is folded carries the alarm of what's hidden under it
+  const chiefRed = !chiefOpen && (xBad || sOwnBad || anyEdBad);
+  const srcRed = sOwnBad || (!open.has('sourcing') && anyEdBad);
+  const line = (id, x1, y1, x2, y2, c, w, op = .55, dash = '') => lines.push(`<path id="${id}" d="M${x1},${y1} L${x2},${y2}" stroke="${c}" stroke-opacity="${op}" stroke-width="${w}" fill="none" ${dash} class="${reduce || dash ? '' : 'draw'}"/>`);
+
+  // chief of staff (Grok Bot): posts every source clip to Real AF's X account in full with its own caption
+  const gx = CX, gy = TY.chief, cG = chiefRed || xBad ? bad : xQuiet ? 'var(--muted)' : 'var(--s1)';
+  const xState = !X ? '' : xBad ? `<span style="color:var(--bad)">${esc(X.issue || 'stalled')}</span>` : xQuiet ? 'X: not reporting yet' : `X: ${+X.posted_recent} new clips posted · ${+X.waiting} waiting`;
+  const tipG = `<b>Chief of Staff</b> · ${esc((X && X.by) || 'Grok Bot')}<br>${xState}${chiefRed ? '<br><span style="color:var(--bad)">Something below has a problem</span>' : ''}<br><span style="color:var(--muted)">Tap to ${chiefOpen ? 'fold' : 'open'}</span>`;
+  g += `<g class="node grow" tabindex="0" role="button" aria-label="Chief of Staff" onclick="toggle('chief')" onkeydown="if(event.key==='Enter')toggle('chief')"
+      data-tip="${esc(tipG)}" onmousemove="tipShow(event,this.dataset.tip)" onmouseleave="tipHide()" style="color:${cG}">
+    <circle cx="${gx}" cy="${gy}" r="80" fill="url(#halo)" class="breathe ${chiefRed || xBad ? 'alarm' : ''}"/>
+    <circle cx="${gx}" cy="${gy}" r="46" fill="var(--node)" stroke="${cG}" stroke-width="2" class="ring ${chiefRed || xBad ? 'alarm-ring' : ''}"/>
+    <text class="lbl" x="${gx}" y="${gy - 3}" font-size="13">Chief of</text><text class="lbl" x="${gx}" y="${gy + 12}" font-size="13">Staff</text>
+  </g>`;
+  if (chiefOpen) {
+    // X, to the right
+    const xx = CX + 240, xy = TY.chief, cX = xBad ? bad : xQuiet ? 'var(--muted)' : 'var(--s1)', dash = xQuiet ? 'stroke-dasharray="4 6"' : '';
+    line('xx', gx + 46, gy, xx - 27, xy, cX, 1.5, .6, dash);
+    if (!xQuiet) edges.push({id: 'xx', w: 0.3 + Math.min(1.2, X.posted_recent / 8), c: cX});
+    const tipX = `<b>X</b> · Real AF${X && X.handle ? ' ' + esc('@' + X.handle.replace(/^@/, '')) : ''}<br>${xState}<br><span style="color:var(--muted)">Tap for details</span>`;
+    g += `<g class="node grow" tabindex="0" role="button" aria-label="Real AF on X" onclick="showX()" onkeydown="if(event.key==='Enter')showX()"
+        data-tip="${esc(tipX)}" onmousemove="tipShow(event,this.dataset.tip)" onmouseleave="tipHide()" style="color:${cX};animation-delay:.1s">
+      <circle cx="${xx}" cy="${xy}" r="46" fill="url(#halo)" class="${xBad ? 'breathe alarm' : ''}"/>
+      <circle cx="${xx}" cy="${xy}" r="27" fill="var(--node)" stroke="${cX}" stroke-width="2" ${xQuiet ? 'stroke-dasharray="3 4"' : ''} class="ring ${xBad ? 'alarm-ring' : ''}"/>
+      <text class="lbl" x="${xx}" y="${xy + 5}" font-size="14">X</text>
+      <text class="sub" x="${xx}" y="${xy + 45}" font-size="11">Real AF</text>
+    </g>`;
+    // the sourcing agent, straight down: full episodes in, raw moments out to the editors
+    const sx = CX, sy = TY.src, cS = srcRed ? bad : 'var(--s1)';
+    line('gs', gx, gy + 46, sx, sy - 55, cS, 1.8, .6);
+    edges.push({id: 'gs', w: 0.6, c: cS});
+    const tipS = `<b>Sourcing agent</b><br>${SO.working ? `Working on ${esc(SO.working)}<br>` : ''}${sOwnBad ? `<span style="color:var(--bad)">${esc(SO.failed.slice(0, 110))}</span><br>` : ''}${!open.has('sourcing') && anyEdBad ? '<span style="color:var(--bad)">An editor has a problem</span><br>' : ''}${+SO.episodes_done} episodes · ${+SO.supplied} moments supplied<br>${+SO.held} in review<br><span style="color:var(--muted)">Tap to ${open.has('sourcing') ? 'fold' : 'open'} the editors · ⓘ for details</span>`;
+    g += `<g class="node grow" tabindex="0" role="button" aria-label="Sourcing agent" onclick="toggle('sourcing')" onkeydown="if(event.key==='Enter')toggle('sourcing')"
+        data-tip="${esc(tipS)}" onmousemove="tipShow(event,this.dataset.tip)" onmouseleave="tipHide()" style="color:${cS};animation-delay:.1s">
+      <circle cx="${sx}" cy="${sy}" r="96" fill="url(#halo)" class="breathe ${srcRed ? 'alarm' : ''}"/>
+      <circle cx="${sx}" cy="${sy}" r="68" fill="none" stroke="${cS}" stroke-opacity=".5" stroke-width="1.5" stroke-dasharray="2 7" class="spin"/>
+      ${SO.working ? `<circle cx="${sx}" cy="${sy}" r="76" fill="none" stroke="${cS}" stroke-width="3" stroke-linecap="round" stroke-dasharray="60 418" class="orbit"/>` : ''}
+      <circle cx="${sx}" cy="${sy}" r="55" fill="var(--node)" stroke="${cS}" stroke-width="2" class="ring ${srcRed ? 'alarm-ring' : ''}"/>
+      <text class="lbl" x="${sx}" y="${sy - 2}" font-size="15">Sourcing</text>
+      <text class="sub" x="${sx}" y="${sy + 16}" font-size="9" letter-spacing=".1em" ${SO.working ? `style="fill:${cS}"` : ''}>${SO.working ? 'WORKING' : `${SO.supplied} SUPPLIED`}</text>
+      ${SO.held ? `<g onclick="event.stopPropagation();showSourcing('review')"><circle cx="${sx + 42}" cy="${sy - 42}" r="14" fill="var(--flag)"/><text x="${sx + 42}" y="${sy - 38}" text-anchor="middle" font-size="12" font-weight="700" fill="#111">${SO.held}</text></g>` : ''}
+      <g onclick="event.stopPropagation();showSourcing()" role="button" aria-label="Sourcing details"><circle cx="${sx + 50}" cy="${sy + 40}" r="12" fill="var(--panel)" stroke="var(--line)"/><text x="${sx + 50}" y="${sy + 44}" text-anchor="middle" font-size="12" style="fill:var(--text-2)">i</text></g>
+    </g>`;
+  }
+  if (srcOpen) for (let i = 0; i < SLOTS; i++) {
+    const x = EDX(i), y = TY.ed, b = bs[i];
     if (!b) {  // open editor slot: where the network grows next
-      lines.push(`<line x1="${CX}" y1="${CY}" x2="${x}" y2="${y}" stroke="var(--ghost)" stroke-dasharray="3 6"/>`);
-      g += `<g class="ghost" aria-hidden="true"><circle cx="${x}" cy="${y}" r="20" fill="none" stroke="var(--ghost)" stroke-dasharray="3 4"/><text x="${x}" y="${y + 4}" text-anchor="middle" font-size="11">${pad(i)}</text></g>`;
+      lines.push(`<line x1="${CX}" y1="${TY.src + 55}" x2="${x}" y2="${y - 20}" stroke="var(--ghost)" stroke-dasharray="3 6"/>`);
+      g += `<g class="ghost grow" aria-hidden="true" style="animation-delay:${.05 * i}s"><circle cx="${x}" cy="${y}" r="20" fill="none" stroke="var(--ghost)" stroke-dasharray="3 4"/><text x="${x}" y="${y + 4}" text-anchor="middle" font-size="11">${pad(i)}</text></g>`;
       continue;
     }
     const c = color(i), sched = b.counts.queued + b.counts.approved, rev = b.counts.ready + b.counts.qa_failed, id = `e${i}`;
-    // red marks the path to a problem: the editor while folded, then the brand set and the broken account once open
-    const bad = 'var(--bad)', aBad = b.accounts.filter(a => a.issue), setBad = aBad.length > 0, edBad = !!b.editor_issue;
-    const redE = open.has(b.id) ? edBad : edBad || setBad, cE = redE ? bad : c, cB = setBad ? bad : c;
+    const aBad = b.accounts.filter(a => a.issue), setBad = aBad.length > 0, eBad = !!b.editor_issue;
+    const redE = open.has(b.id) ? eBad : eBad || setBad, cE = redE ? bad : c, cB = setBad ? bad : c;
     const why = [b.editor_issue && `Editor: ${b.editor_issue}`, ...aBad.map(a => `${(PF[a.platform] || [a.platform])[0]}: ${a.issue}`)].filter(Boolean);
-    lines.push(`<path id="${id}" d="M${CX},${CY} L${x},${y}" stroke="${cE}" stroke-opacity=".5" stroke-width="1.5" fill="none" class="${reduce ? '' : 'draw'}"/>`);
+    line(id, CX, TY.src + 55, x, y - 38, cE, 1.5, .5);
     edges.push({id, w: b.working ? 1.2 : 0.3, c: cE});
     const circ = 2 * Math.PI * 44, buf = Math.min(1, sched / 3);
     g += `<g class="node grow" tabindex="0" role="button" aria-label="Editor ${pad(i)}" onclick="toggle('${b.id}')" onkeydown="if(event.key==='Enter')toggle('${b.id}')"
-        data-tip="${esc(`<b>Editor ${pad(i)}</b><br>${redE ? `<span style="color:var(--bad)">${esc(why.join(' · ').slice(0, 120))}</span><br>` : ''}${+sched} scheduled · ${+rev} in review<br><span style="color:var(--muted)">Tap to ${open.has(b.id) ? 'fold' : 'open'}</span>`)}" onmousemove="tipShow(event,this.dataset.tip)" onmouseleave="tipHide()" style="color:${cE}">
+        data-tip="${esc(`<b>Editor ${pad(i)}</b><br>${redE ? `<span style="color:var(--bad)">${esc(why.join(' · ').slice(0, 120))}</span><br>` : ''}${+sched} scheduled · ${+rev} in review<br><span style="color:var(--muted)">Tap to ${open.has(b.id) ? 'fold' : 'open'}</span>`)}" onmousemove="tipShow(event,this.dataset.tip)" onmouseleave="tipHide()" style="color:${cE};animation-delay:${.05 * i}s">
       <circle cx="${x}" cy="${y}" r="74" fill="url(#halo)" class="${b.enabled ? 'breathe' : ''} ${redE ? 'alarm' : ''}"/>
       <circle cx="${x}" cy="${y}" r="38" fill="var(--node)" stroke="${cE}" stroke-width="2" class="ring ${redE ? 'alarm-ring' : ''}"/>
       <circle cx="${x}" cy="${y}" r="45" fill="none" stroke="var(--line)" stroke-width="3"/>
@@ -281,9 +334,9 @@ function draw() {
       ${rev && !open.has(b.id) ? `<g onclick="event.stopPropagation();showSet('${b.id}','review')"><circle cx="${x + 32}" cy="${y - 32}" r="12" fill="var(--flag)"/><text x="${x + 32}" y="${y - 28}" text-anchor="middle" font-size="11" font-weight="700" fill="#111">${rev}</text></g>` : ''}
     </g>`;
     if (!open.has(b.id)) continue;
-    // the editor's brand set
-    const [bx, by] = pol(345, ang), bid = `b${i}`;
-    lines.push(`<path id="${bid}" d="M${x},${y} L${bx},${by}" stroke="${cB}" stroke-opacity=".6" stroke-width="2" fill="none" class="${reduce ? '' : 'draw'}"/>`);
+    // its brand set, straight down
+    const bx = x, by = TY.set, bid = `b${i}`;
+    line(bid, x, y + 45, bx, by - 42, cB, 2, .6);
     edges.push({id: bid, w: 0.7, c: cB});
     g += `<g class="node grow" tabindex="0" role="button" aria-label="Editor ${pad(i)} brand set" onclick="showSet('${b.id}')" onkeydown="if(event.key==='Enter')showSet('${b.id}')"
         data-tip="${esc(`<b>Brand set</b> · Editor ${pad(i)}<br>${setBad ? `<span style="color:var(--bad)">${aBad.length} account${aBad.length > 1 ? 's' : ''} with a problem</span><br>` : ''}Tap for stats and review`)}" onmousemove="tipShow(event,this.dataset.tip)" onmouseleave="tipHide()" style="color:${cB};animation-delay:.1s">
@@ -294,16 +347,16 @@ function draw() {
       <text class="sub" x="${bx}" y="${by + 22}" font-size="8" letter-spacing=".08em">VIEWS</text>
       ${rev ? `<g onclick="event.stopPropagation();showSet('${b.id}','review')"><circle cx="${bx + 31}" cy="${by - 31}" r="12" fill="var(--flag)"/><text x="${bx + 31}" y="${by - 27}" text-anchor="middle" font-size="11" font-weight="700" fill="#111">${rev}</text></g>` : ''}
     </g>`;
-    // its accounts, one per platform
-    const n = b.accounts.length, fan = 32, L = 170;
+    // its accounts, one per platform, fanned out below
+    const n = b.accounts.length, gap = 84;
     b.accounts.forEach((a, k) => {
-      const pang = (ang + (k - (n - 1) / 2) * fan) * Math.PI / 180, px = bx + L * Math.cos(pang), py = by + L * Math.sin(pang), p = PF[a.platform] || [a.platform, a.platform.slice(0, 2).toUpperCase(), null];
+      const px = bx + (k - (n - 1) / 2) * gap, py = TY.pf, p = PF[a.platform] || [a.platform, a.platform.slice(0, 2).toUpperCase(), null];
       const pid = `p${i}_${k}`, v = bsViews(b, a.platform), handle = safeHandle(a.handle);
       const href = a.connected && handle && p[2] ? p[2](handle) : null, cP = a.issue ? bad : c;
       if (a.connected) {
-        lines.push(`<path id="${pid}" d="M${bx},${by} L${px},${py}" stroke="${cP}" stroke-opacity=".55" stroke-width="1.5" fill="none" class="${reduce ? '' : 'draw'}"/>`);
+        line(pid, bx, by + 42, px, py - 27, cP, 1.5, .55);
         edges.push({id: pid, w: 0.35 + Math.min(1.6, v / 400), c: cP});
-      } else lines.push(`<line x1="${bx}" y1="${by}" x2="${px}" y2="${py}" stroke="var(--ghost)" stroke-dasharray="3 6"/>`);
+      } else lines.push(`<line x1="${bx}" y1="${by + 42}" x2="${px}" y2="${py - 27}" stroke="var(--ghost)" stroke-dasharray="3 6"/>`);
       const tipTxt = a.connected ? `<b>${esc(p[0])}</b> ${esc(a.handle || '')}<br>${a.issue ? `<span style="color:var(--bad)">${esc(a.issue.slice(0, 120))}</span><br>` : ''}${esc(fmt(a.followers))} followers · ${esc(fmt(v))} views<br><span style="color:var(--muted)">Open profile ↗</span>` : `<b>${esc(p[0])}</b><br>Not connected yet`;
       const go = href ? `window.open('${href}','_blank','noopener')` : '';
       g += `<g class="${a.connected ? 'node' : 'ghost'} grow" ${href ? `tabindex="0" role="link" aria-label="${p[0]} profile" onclick="${go}" onkeydown="if(event.key==='Enter')${go}"` : ''}
@@ -315,56 +368,18 @@ function draw() {
       </g>`;
     });
   }
-  // the sourcing agent at the centre: full episodes in, raw moments out along every branch to the editors
-  // (Matt, 2026-11-23: "replace the chief of staff with the sourcing agent. Because right now, I'm the chief of staff")
-  const SO = D.sourcing || {held: 0, supplied: 0, episodes_done: 0}, sBad = !!SO.failed, cS = sBad ? 'var(--bad)' : 'var(--s1)';
-  const tipS = `<b>Sourcing agent</b><br>${SO.working ? `Working on ${esc(SO.working)}<br>` : ''}${sBad ? `<span style="color:var(--bad)">${esc(SO.failed.slice(0, 110))}</span><br>` : ''}${+SO.episodes_done} episodes · ${+SO.supplied} moments supplied<br>${+SO.held} in review`;
-  g += `<g class="node" tabindex="0" role="button" aria-label="Sourcing agent" onclick="showSourcing()" onkeydown="if(event.key==='Enter')showSourcing()"
-      data-tip="${esc(tipS)}" onmousemove="tipShow(event,this.dataset.tip)" onmouseleave="tipHide()" style="color:${cS}">
-    <circle cx="${CX}" cy="${CY}" r="96" fill="url(#halo)" class="breathe ${sBad ? 'alarm' : ''}"/>
-    <circle cx="${CX}" cy="${CY}" r="68" fill="none" stroke="${cS}" stroke-opacity=".5" stroke-width="1.5" stroke-dasharray="2 7" class="spin"/>
-    ${SO.working ? `<circle cx="${CX}" cy="${CY}" r="76" fill="none" stroke="${cS}" stroke-width="3" stroke-linecap="round" stroke-dasharray="60 418" class="orbit"/>` : ''}
-    <circle cx="${CX}" cy="${CY}" r="55" fill="var(--node)" stroke="${cS}" stroke-width="2" class="ring ${sBad ? 'alarm-ring' : ''}"/>
-    <text class="lbl" x="${CX}" y="${CY - 2}" font-size="15">Sourcing</text>
-    <text class="sub" x="${CX}" y="${CY + 16}" font-size="9" letter-spacing=".1em" ${SO.working ? `style="fill:${cS}"` : ''}>${SO.working ? 'WORKING' : `${SO.supplied} SUPPLIED`}</text>
-    ${SO.held ? `<g onclick="event.stopPropagation();showSourcing('review')"><circle cx="${CX + 42}" cy="${CY - 42}" r="14" fill="var(--flag)"/><text x="${CX + 42}" y="${CY - 38}" text-anchor="middle" font-size="12" font-weight="700" fill="#111">${SO.held}</text></g>` : ''}
-  </g>`;
-  // the X branch: the chief of staff (Grok Bot) posts every new source clip to Real AF's X account in full, with its own
-  // caption (Matt, 2026-11-24: "that is technically part of the process"). Drawn between editor slots, opposite Editor 01.
-  const X = SO.x;
-  if (X) {
-    const xa = START() + 180 + 18, [gx, gy] = pol(330, xa), [xx, xy] = pol(470, xa);
-    const xBad = X.status === 'stalled', quiet = X.status === 'not_reporting', cX = xBad ? 'var(--bad)' : quiet ? 'var(--muted)' : 'var(--s1)';
-    const dash = quiet ? 'stroke-dasharray="4 6"' : '';
-    lines.push(`<path id="xg" d="M${CX},${CY} L${gx},${gy}" stroke="${cX}" stroke-opacity=".55" stroke-width="1.5" fill="none" ${dash}/>`);
-    lines.push(`<path id="xx" d="M${gx},${gy} L${xx},${xy}" stroke="${cX}" stroke-opacity=".6" stroke-width="1.5" fill="none" ${dash}/>`);
-    if (!quiet) { edges.push({id: 'xg', w: 0.3 + Math.min(1.2, X.posted_recent / 8), c: cX}); edges.push({id: 'xx', w: 0.3 + Math.min(1.2, X.posted_recent / 8), c: cX}); }
-    const state = xBad ? `<span style="color:var(--bad)">${esc(X.issue || 'stalled')}</span>` : quiet ? 'Not reporting yet: no X posts recorded' : `${+X.posted_recent} new clips posted · ${+X.waiting} waiting`;
-    const tipG = `<b>Chief of Staff</b> · ${esc(X.by || 'Grok Bot')}<br>Posts every source clip to X in full<br>${state}<br><span style="color:var(--muted)">Tap for details</span>`;
-    const tipX = `<b>X</b> · Real AF${X.handle ? ' ' + esc('@' + X.handle.replace(/^@/, '')) : ''}<br>${state}${X.handle ? '<br><span style="color:var(--muted)">Open profile ↗</span>' : ''}`;
-    const xh = safeHandle(X.handle), xgo = xh ? `window.open('https://x.com/${xh}','_blank','noopener')` : 'showX()';
-    g += `<g class="node grow" tabindex="0" role="button" aria-label="Chief of Staff" onclick="showX()" onkeydown="if(event.key==='Enter')showX()"
-        data-tip="${esc(tipG)}" onmousemove="tipShow(event,this.dataset.tip)" onmouseleave="tipHide()" style="color:${cX}">
-      <circle cx="${gx}" cy="${gy}" r="62" fill="url(#halo)" class="${quiet ? '' : 'breathe'} ${xBad ? 'alarm' : ''}"/>
-      <circle cx="${gx}" cy="${gy}" r="36" fill="var(--node)" stroke="${cX}" stroke-width="2" ${quiet ? 'stroke-dasharray="3 4"' : ''} class="ring ${xBad ? 'alarm-ring' : ''}"/>
-      <text class="lbl" x="${gx}" y="${gy - 2}" font-size="11">Chief of</text><text class="lbl" x="${gx}" y="${gy + 11}" font-size="11">Staff</text>
-    </g>
-    <g class="node grow" tabindex="0" role="link" aria-label="Real AF on X" onclick="${xgo}" onkeydown="if(event.key==='Enter')${xgo}"
-        data-tip="${esc(tipX)}" onmousemove="tipShow(event,this.dataset.tip)" onmouseleave="tipHide()" style="color:${cX};animation-delay:.15s">
-      <circle cx="${xx}" cy="${xy}" r="46" fill="url(#halo)" class="${xBad ? 'breathe alarm' : ''}"/>
-      <circle cx="${xx}" cy="${xy}" r="27" fill="var(--node)" stroke="${cX}" stroke-width="2" ${quiet ? 'stroke-dasharray="3 4"' : ''} class="ring ${xBad ? 'alarm-ring' : ''}"/>
-      <text class="lbl" x="${xx}" y="${xy + 5}" font-size="14">X</text>
-      <text class="sub" x="${xx}" y="${xy + 45}" font-size="11">Real AF</text>
-    </g>`;
-  }
   g += '</g></svg>';
   const st = document.getElementById('stage');
   st.innerHTML = g;
   st.querySelector('#edges').innerHTML = lines.join('');
   edges.forEach(e => { e.el = document.getElementById(e.id); e.len = e.el ? e.el.getTotalLength() : 0; });
   particles = [];
-  // zoom to the web itself, leaving room for the top bar
-  const svg = st.querySelector('svg'), bb = svg.querySelector('#nodes').getBBox(), m = 36, k = Math.max(bb.width / innerWidth, bb.height / innerHeight), topPad = 72 * k, botPad = 40 * k;
+  // zoom to the tree itself, leaving room for the top bar; the frame is fixed per layout, so nodes growing in don't skew it
+  const svg = st.querySelector('svg'), nodes = svg.querySelector('#nodes'), kids = [...nodes.children];
+  kids.forEach(k_ => k_.style.animation = 'none');
+  const bb = nodes.getBBox();
+  kids.forEach(k_ => k_.style.animation = '');
+  const m = 36, k = Math.max(bb.width / innerWidth, bb.height / innerHeight), topPad = 72 * k, botPad = 40 * k;
   svg.setAttribute('viewBox', `${bb.x - m} ${bb.y - m - topPad} ${bb.width + 2 * m} ${bb.height + 2 * m + topPad + botPad}`);
 }
 
@@ -508,6 +523,7 @@ function showX() {
     <div style="color:var(--text-2);font-size:13px">The chief of staff posts every new source clip to Real AF's X account in full, with its own caption, and records each one in <i>posted_to_x.txt</i> in the Drive archive. A source clip leaves the Mac only once it's on X and no editor needs it.</div>
     <div class="nums" style="margin-top:12px"><div><b>${+X.posted_recent}</b><span>new clips on X</span></div><div><b>${+X.waiting}</b><span>waiting</span></div><div><b>${+X.posted}</b><span>recorded in all</span></div></div>
     <div class="sec">Last recorded</div><div style="margin-top:6px">${t(X.last_update)}</div>
+    ${safeHandle(X.handle) ? `<div class="sec">Account</div><div class="plist"><a href="https://x.com/${safeHandle(X.handle)}" target="_blank" rel="noopener"><span class="h">X @${esc(safeHandle(X.handle))}</span><span class="v">Open ↗</span></a></div>` : ''}
     ${X.status === 'not_reporting' ? '<div class="done">Nothing recorded yet. Once the chief of staff adds a line to posted_to_x.txt for each clip it posts, this branch shows live and turns red if it stalls for 2 days.</div>' : ''}`, () => showX());
 }
 
