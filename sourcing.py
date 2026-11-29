@@ -360,6 +360,25 @@ class Quiet:
         seg = self.db[i0:i1 + 1] + 0.008 * np.abs(np.arange(i0, i1 + 1) - t * 100)  # the deepest dip wins; slight pull toward t
         return (i0 + int(np.argmin(seg))) / 100
 
+    def onset(self, t, limit, fps, below=22):
+        """Matt (2026-11-29): a clip starts "maybe a frame or two before I start talking and no more". From a cut point t
+        in the gap, find where the first word really begins (whisper's word times can sit a second or more early after
+        a long pause): the first 30 ms within `below` dB of speech level, then back down its rising edge to where it
+        leaves the room tone, so a soft first consonant is kept. Returns that minus 1.5 frames (1-2 frames of lead),
+        never earlier than t; t itself if speech is already under way there or none is found before `limit`."""
+        i0, i1 = max(0, int(t * 100)), min(len(self.db) - 3, int(limit * 100))
+        seg = self.db[i0:i1 + 3]
+        hot = seg > self.speech - below
+        k = next((i for i in range(len(seg) - 2) if hot[i] and hot[i + 1] and hot[i + 2]), None)
+        if not k:
+            return t
+        room = float(np.median(seg[max(0, k - 30):k]))  # the room tone just before the word
+        for _ in range(8):  # a word's rising edge is short; 80 ms at most
+            if k == 0 or seg[k - 1] <= max(room + 10, self.speech - 50):  # not inaudible mouth noise
+                break
+            k -= 1
+        return max(t, (i0 + k) / 100 - 1.5 / fps)
+
     def level(self, t):
         i = int(t * 100)
         return float(self.db[max(0, i - 2):i + 3].min()) - self.speech
@@ -381,7 +400,8 @@ def heard(path, tail=False, secs=5):
     """What whisper hears in the first (or last) few seconds of a cut clip."""
     with tempfile.TemporaryDirectory() as d:
         pos = ['-sseof', f'-{secs}'] if tail else ['-t', str(secs)]
-        subprocess.run(['ffmpeg', '-v', 'error', '-y'] + pos + ['-i', path, '-ac', '1', '-ar', '16000', f'{d}/a.wav'], check=True)
+        pad = [] if tail else ['-af', 'adelay=500:all=1']  # clips open right on the first word; whisper hears it better after a beat
+        subprocess.run(['ffmpeg', '-v', 'error', '-y'] + pos + ['-i', path] + pad + ['-ac', '1', '-ar', '16000', f'{d}/a.wav'], check=True)
         subprocess.run(['whisper-cli', '-m', os.path.expanduser(CFG['whisper_model']), '-f', f'{d}/a.wav', '-np', '-otxt', '-of', f'{d}/o'],
                        check=True, capture_output=True)
         return open(f'{d}/o.txt').read()
@@ -485,7 +505,9 @@ def source(ref, title=None, repick=False):
             prv = sents[a - 1]['end'] if a > 0 else 0
             # into the gap before the first word and after the last; whisper's boundaries run late or early by a few
             # hundred ms, so look a little past the neighbouring sentence's edge for the real gap
-            start = quiet.at(s0, max(prv - 0.2, s0 - 0.6), s0 + 0.08)
+            gap = quiet.at(s0, max(prv - 0.2, s0 - 0.6), s0 + 0.08)
+            # then forward to the first word itself: 1-2 frames of lead, no dead air (Matt, 2026-11-29)
+            start = quiet.onset(gap, min(e0, gap + 6), fps)
             end = quiet.at(e0, e0 - 0.08, min(nxt + 0.2, e0 + 0.6))
             why_not = None
             if fw.EXCLUDE_WORDS.search(text):
@@ -514,8 +536,10 @@ def source(ref, title=None, repick=False):
                     break
                 if attempt == 2:
                     break
-                if es == 'clipped':
-                    start = quiet.at(start - 0.25, start - 0.8, start - 0.06)
+                if es == 'clipped':  # a soft first word: a more sensitive onset, then the previous gap
+                    if attempt == 1:
+                        gap = quiet.at(gap - 0.25, gap - 0.8, gap - 0.06)
+                    start = quiet.onset(gap, min(e0, gap + 6), fps, below=34)
                 if ee == 'clipped':
                     end = quiet.at(end + 0.25, end + 0.06, end + 0.8)
                 fw.log(f"sourcing {title}: {name} {'start' if es == 'clipped' else 'end'} clipped a word; re-cutting at {mmss(start)}-{mmss(end)}")
