@@ -13,7 +13,7 @@ ACTIVE = opt('--active', 'none')
 ANIM = '--animate' in args
 words = []
 for s in json.load(open(src))['transcription']:
-    w = s['text'].strip()
+    w = re.sub(r'^[-\u2013\u2014]+', '', s['text'].strip())  # verbatim transcripts mark cross-talk as "-That"
     if not w: continue
     if CENSOR:
         w = re.sub(r'(?i)\b(sh)i(t\w*)', r'\1*\2', w)

@@ -173,6 +173,10 @@ def clean_cache(days=None):
             os.remove(p)
 
 
+VERBATIM_PROMPT = 'Um, so, uh, I mean, like, you know, I- I was, uh, gonna say, um, the thing is, uh, yeah.'
+VERBATIM_SINCE = 1795977953  # 2026-11-29: transcripts before this left fillers out; re-prep them when nothing depends on them
+
+
 def prep(arg):
     c = db()
     row = c.execute('SELECT * FROM raw_clips WHERE id=? OR path=?', (arg, arg)).fetchone()
@@ -185,9 +189,14 @@ def prep(arg):
     orientation = 'vertical' if h > w else 'landscape'
     crop, flags = (None, []) if orientation == 'vertical' else crop_plan(src, w, h, dur)
     subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', src, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', f'{out}/audio.wav'], check=True)
-    subprocess.run(['whisper-cli', '-m', os.path.expanduser(CFG['whisper_model']), '-f', f'{out}/audio.wav', '-np', '-ml', '1', '-sow', '-oj', '-of', f'{out}/words'],
-                   check=True, capture_output=True)
+    # verbatim (Matt, 2026-11-29: "We want to remove filler words"): without a prompt, whisper silently drops ums, uhs,
+    # stutters and cut-off words ("We- there is" comes out as "There is"), so the editor never saw them to cut them.
+    # A disfluent prompt makes it write them down.
+    subprocess.run(['whisper-cli', '-m', os.path.expanduser(CFG['whisper_model']), '-f', f'{out}/audio.wav', '-np', '-ml', '1', '-sow', '-oj', '-of', f'{out}/words',
+                    '--prompt', VERBATIM_PROMPT], check=True, capture_output=True)
     os.remove(f'{out}/audio.wav')
+    if os.path.exists(f'{out}/words.orig.json'):  # caption fixes made on the old transcript no longer line up
+        os.remove(f'{out}/words.orig.json')
     words = [s['text'].strip() for s in json.load(open(f'{out}/words.json'))['transcription'] if s['text'].strip()]
     transcript = ' '.join(words)
     c.execute('INSERT OR REPLACE INTO preps VALUES(?,?,?,?,?,?,?,?,?,?,?)',
@@ -251,14 +260,20 @@ def music_start(fname):
 # ---------- decide ----------
 DECISION_SCHEMA = {
     'type': 'object', 'additionalProperties': False,
-    'required': ['excluded', 'exclusion_reason', 'usable', 'skip_reason', 'topical', 'opening_raises_question', 'hook', 'alt_hooks', 'mood', 'song',
-                 'post_caption', 'hashtags', 'risk_flags', 'caption_fixes', 'profile_verdict', 'profile_basis', 'trim'],
+    'required': ['excluded', 'exclusion_reason', 'usable', 'skip_reason', 'topical', 'opening_raises_question', 'opening_loop', 'feeling',
+                 'viewer_response', 'hook', 'alt_hooks', 'mood', 'song', 'post_caption', 'hashtags', 'risk_flags', 'caption_fixes',
+                 'profile_verdict', 'profile_basis', 'trim'],
     'properties': {
         'excluded': {'type': 'boolean', 'description': 'hits a hard exclusion; checked before anything else'},
         'exclusion_reason': {'type': 'string'},
         'usable': {'type': 'boolean'}, 'skip_reason': {'type': 'string'},
         'topical': {'type': 'boolean', 'description': 'depends on a news event that will date'},
-        'opening_raises_question': {'type': 'boolean'},
+        'opening_raises_question': {'type': 'boolean', 'description': 'the first 3-5 s of the TRIMMED clip open a loop (Matt, 2026-11-29)'},
+        'opening_loop': {'type': 'string', 'description': 'the words heard in the first 3-5 s after the trim, then the question they leave the viewer with'},
+        'feeling': {'type': 'string', 'enum': ['satisfaction', 'inspiration', 'motivation', 'other', 'none'],
+                    'description': 'the feeling the clip as a whole delivers; "none" if it delivers none'},
+        'viewer_response': {'type': 'array', 'items': {'type': 'string', 'enum': ['like', 'share', 'reflect', 'act']},
+                            'description': 'what it would make a viewer want to do; empty if nothing'},
         'hook': {'type': 'string'}, 'alt_hooks': {'type': 'array', 'items': {'type': 'string'}},
         'mood': {'type': 'string', 'enum': ['reflective', 'epic', 'hype', 'dark', 'warm']},
         'song': {'type': 'string', 'description': 'exact file name from the list, or "none" for no music'},
@@ -324,6 +339,12 @@ def editor_notes(eid):
             + '\n'.join(f"- {n['text']}" for n in notes) + '\n')
 
 
+def first_rule():
+    """Matt's top-priority rule (2026-11-29): open a loop, no wasted frame, no filler, deliver a feeling. From the Output Spec."""
+    spec = open(SPEC).read()
+    return spec[spec.index('## The first rule'):spec.index('## The product')].strip()
+
+
 def decide_prompt(row, prep_row, ed, pool):
     spec = open(SPEC).read()
     rules = spec[spec.index('## Hook rules'):spec.index('## Choices the editor makes per clip')]
@@ -336,6 +357,9 @@ def decide_prompt(row, prep_row, ed, pool):
 Natalie (human editor) cut this raw clip. Decide the text hook, the music bed and the post caption. Output JSON only.
 
 {exclusions}
+After the exclusions, THIS is the rule that matters most. It outranks every other craft rule below:
+{first_rule()}
+
 {rules}
 Performance playbook (what made past clips win or flop, learned from every editor's posts):
 {playbook}
@@ -362,6 +386,13 @@ reaction clips where a played video has its own sound, get song "none" (mood sti
 
 Also:
 - usable=false only if the clip is unusable (cut mid-thought with no payoff, mostly crosstalk, unclear audio); say why in skip_reason.
+- opening_raises_question / opening_loop: judge the first 3-5 seconds AFTER your trim (about the first 10-15 words you
+  keep), as a stranger scrolling. true only if they open a loop and make the viewer curious enough to keep watching.
+  opening_loop: quote those words, then the question they leave open. If no sentence in the clip can open one, false.
+- feeling: what the whole clip leaves the viewer with (satisfaction, inspiration, motivation, or "other" for another
+  feeling that makes them want to do something); "none" if it delivers none. viewer_response: what it would make them
+  want to do (like, share, reflect, act); empty if nothing. Be honest: Matt: "if the video doesn't make them want to
+  like or share or reflect or take action, then it's not a video worth posting."
 - topical=true if it depends on a news event or date that will go stale.
 - profile_verdict: judge the clip against the content profile. "approve" only if it clearly matches what Matt has
   approved before; "reject" if it clearly matches what he rejects; otherwise "unclear". profile_basis: the profile line
@@ -381,14 +412,16 @@ Also:
   0). end: index of the last word to keep; it MUST end a sentence (drop a trailing half-sentence). remove: word ranges
   {{from, to, why}} to cut inside: filler (um, uh, like, you know, I mean), stutters and repeated words, false starts,
   and whole sentences or asides that slow it down, only when what's left still reads as one natural, continuous
-  thought. Never remove part of a sentence that leaves it broken or changes its meaning. Never cut the payoff. Dead
+  thought. The transcript is verbatim: every "um", "uh", cut-off word (ending in "-", like "We-") and restart you see
+  is really in the audio, and every one you keep is heard. Remove them all (a cut-off word with the words of its
+  abandoned restart, e.g. "who wouldn't- in other-"), keeping the words the sentence actually needs. Never remove part of a sentence that leaves it broken or changes its meaning. Never cut the payoff. Dead
   air is shortened automatically; don't list pauses.
   On-screen inserts in this clip: {inserts_text(row)}
   Clip craft (all editors; Matt's rules win wherever they differ):
   - It has to work for a stranger who has never seen Andy, this episode or this topic. One clip, one topic.
   - Setup before answer: the question or situation first, then Andy's point, then the payoff. Let the setup play long
     enough for the payoff to make sense; context beats being short.
-  - Open on the strongest whole sentence: cut throat-clearing in front of it ("I know this. I know that...", "My main
+  - Open on the strongest whole sentence, one that opens a loop in the first 3-5 seconds: cut throat-clearing in front of it ("I know this. I know that...", "My main
     question..."). If the opening sentence only announces an example ("I'll use the example of a restaurant"), start
     where the claim itself starts. A clear question (DJ, a caller, a submitted question) is a good opener.
   - The first line never leans on something the viewer didn't hear: no opening "that", "this", "he", "they" pointing
@@ -422,7 +455,9 @@ def decide(raw_id, eid, manual=None):
     c = db()
     ed = editor(eid)
     row = c.execute('SELECT * FROM raw_clips WHERE id=?', (raw_id,)).fetchone()
-    if not c.execute('SELECT 1 FROM preps WHERE raw_id=?', (raw_id,)).fetchone():
+    pr0 = c.execute('SELECT prepared_at FROM preps WHERE raw_id=?', (raw_id,)).fetchone()
+    live = c.execute("SELECT 1 FROM edits WHERE raw_id=? AND status IN ('decided','ready','qa_failed','approved','queued')", (raw_id,)).fetchone()
+    if not pr0 or (pr0[0] < VERBATIM_SINCE and not live):  # old transcripts hid the fillers; word indices only matter to live edits
         prep(str(raw_id))
     prep_row = c.execute('SELECT * FROM preps WHERE raw_id=?', (raw_id,)).fetchone()
     recent = [r[0] for r in c.execute('SELECT song FROM edits WHERE editor=? AND raw_id!=? AND song IS NOT NULL ORDER BY id DESC LIMIT 5', (eid, raw_id))]
@@ -469,10 +504,14 @@ def decide(raw_id, eid, manual=None):
         status, note = 'skipped', f"content profile: Matt rejects clips like this ({d.get('profile_basis', '')})"
     elif d['topical'] and age_days > CFG.get('topical_max_age_days', 14):
         status, note = 'skipped', f'topical clip, {age_days:.0f} days old'
-    elif d['risk_flags'] or (not d['opening_raises_question'] and d.get('profile_verdict') != 'approve'):
-        # once the content profile says Matt approves clips like this, a non-question opening no longer holds it
-        note = '; '.join(d['risk_flags'] + ([] if d['opening_raises_question'] or d.get('profile_verdict') == 'approve'
-                                            else ['opening does not raise a question']))
+    # Matt, 2026-11-29 (top priority): "The first 3 to 5 seconds need to make the viewer curious" and "if the video
+    # doesn't make them want to like or share or reflect or take action, then it's not a video worth posting."
+    elif 'feeling' in d and (d['feeling'] == 'none' or not d.get('viewer_response')):
+        status, note = 'skipped', 'delivers no feeling: nothing that makes a viewer want to like, share, reflect or act'
+    elif 'opening_loop' in d and not d['opening_raises_question']:
+        status, note = 'skipped', f"the first 3-5 s don't open a loop ({d.get('opening_loop', '')[:200]})"
+    elif d['risk_flags'] or not d['opening_raises_question']:
+        note = '; '.join(d['risk_flags'] + ([] if d['opening_raises_question'] else ['opening does not raise a question']))
     v = (c.execute('SELECT MAX(version) FROM edits WHERE raw_id=? AND editor=?', (raw_id, eid)).fetchone()[0] or 0) + 1
     cur = c.execute('INSERT INTO edits(raw_id,editor,version,status,decision,hook,song,music_start,note,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
                     (raw_id, eid, v, status, json.dumps(d), d['hook'], d['song'] if d['usable'] else None,
@@ -565,7 +604,7 @@ def render(edit_id, retried=False):
             note = '; '.join(x for x in (note, 'Context check: ' + '; '.join(sc['problems']) + (f" | Fix: {sc['fix']}" if sc['fix'] else '')) if x)
             c.execute('UPDATE edits SET note=? WHERE id=?', (note[:1500], edit_id))
             c.commit()
-    safe = not d['risk_flags'] and (d['opening_raises_question'] or d.get('profile_verdict') == 'approve') and not d['topical'] and not note
+    safe = not d['risk_flags'] and d['opening_raises_question'] and not d['topical'] and not note  # loop rule: no profile excuse (2026-11-29)
     # Matt, 2026-11-23: "Automated posts should be safest stuff." Anything flagged waits for a human, even with auto_post on.
     status = 'qa_failed' if q['problems'] else ('approved' if ed.get('auto_post') and safe else 'ready')
     c.execute('UPDATE edits SET status=?, updated=? WHERE id=?', (status, time.time(), edit_id))
@@ -1205,13 +1244,16 @@ def removal_ok(words, a, b):
     cut = [norm(w) for w in words[a:b + 1] if norm(w)]
     if not cut:
         return True
-    whole = (a == 0 or END.search(words[a - 1] or '')) and END.search(words[b] or '')
+    prev = next((w for w in reversed(words[:a]) if w), '')  # blank tokens between sentences don't count
+    whole = (not prev or END.search(prev)) and END.search(words[b] or '')
     if whole:
         return True
     n = len(cut)
     after = [norm(w) for w in words[b + 1:b + 1 + n] if norm(w)]
     before = [norm(w) for w in words[max(0, a - n):a] if norm(w)]
     if cut == after or cut == before:          # stutter / restart: "you get, you get"
+        return True
+    if n <= 4 and re.search(r'[-\u2013\u2014]$', words[b].strip()):  # false start ending on a cut-off word: "We-", "who wouldn't- in other-"
         return True
     return n <= 4 and all(w in FILLER for w in cut)  # short filler: "you know", "I mean", "like"
 
@@ -1262,6 +1304,21 @@ def paper_check(edit_id):
     if not w:
         return []
     out = []
+    for i, x in enumerate(w):  # Matt, 2026-11-29: "We want to remove filler words"
+        if x in ('um', 'uh', 'uhm', 'erm', 'hmm'):
+            out.append(f'"{x}" left in: "...{" ".join(raw[max(0, i - 3):i + 4])}..."')
+            break
+    for i, x in enumerate(raw):
+        if re.search(r'\w[-\u2013\u2014]$', x):
+            out.append(f'cut-off word "{x}" left in (a false start): "...{" ".join(raw[max(0, i - 3):i + 4])}..."')
+            break
+    toks5 = json.load(open(tw))['transcription']
+    first5 = [re.sub(r"[^\w']", '', t['text'].strip().lower()) for t in toks5 if t['text'].strip() and t['offsets']['from'] < 5000]
+    j5 = ' '.join(first5)
+    for f in ('you know', 'i mean', 'basically', 'okay so'):
+        if re.search(rf'\b{f}\b', j5):
+            out.append(f'filler "{f}" in the first 5 seconds (Matt: "there cannot be a frame of filler"): "{" ".join(raw[:len(first5)])}"')
+            break
     if w[0] in LINK_START:
         out.append(f'opens on "{w[0]}" (a link or filler word): start on the sentence\'s real first word or the next whole sentence')
     for f in FILLER_END:
@@ -1315,7 +1372,11 @@ def sense_check(edit_id):
     raw_words = json.load(open(words_path(e['raw_id'])))['transcription']
     full = ''.join(t['text'] for t in raw_words).strip()
     tw = os.path.join(WORK, 'trim', str(edit_id), 'words.json')
-    kept = ''.join(t['text'] for t in json.load(open(tw))['transcription']).strip() if os.path.exists(tw) else full
+    kept_t = json.load(open(tw))['transcription'] if os.path.exists(tw) else raw_words
+    kept = ''.join(t['text'] for t in kept_t).strip()
+    spoken_t = [t for t in kept_t if t['text'].strip()]
+    first5 = ''.join(t['text'] for t in spoken_t if t['offsets']['from'] < 5000).strip()
+    lead = spoken_t[0]['offsets']['from'] / 1000 if spoken_t else 0
     work = os.path.join(WORK, 'check', str(edit_id))
     os.makedirs(work, exist_ok=True)
     dur = probe(e['path'])[3]
@@ -1342,7 +1403,8 @@ Read the frames in this folder: out0-out7.jpg are the FINISHED clip (evenly spac
 cut from. Then judge the finished clip as a viewer who has seen nothing else.
 
 On-screen hook: "{e['hook']}"
-What the finished clip says (exactly, after the edit):
+The first 5 seconds say (verbatim; the first word starts about {lead:.2f} s in): "{first5}"
+What the finished clip says (exactly, after the edit; the transcript is verbatim, so any um, uh or cut-off word "-" is heard):
 \"\"\"{kept}\"\"\"
 What the raw clip said before editing:
 \"\"\"{full}\"\"\"
@@ -1359,6 +1421,13 @@ works=false if ANY of these is true:
 - in order, the sentences don't make one complete thought (setup, point, landing), or the last sentence doesn't land
   the point (it ends on a setup, a listener's question or filler), or the ending changes what Andy meant;
 - the last frame (out8) is on a listener reacting rather than the person making the point.
+- Matt's top-priority rule (2026-11-29): "Every single video needs to open a loop... The first 3 to 5 seconds need to
+  make the viewer curious... there cannot be a frame of waste. There cannot be a frame of filler... if the video
+  doesn't make them want to like or share or reflect or take action, then it's not a video worth posting." So also
+  works=false if: the hook plus the first 5 seconds don't open a loop that makes a stranger curious; there's filler,
+  throat-clearing or preamble in the first 5 seconds, or more than about 0.15 s before the first word; any um, uh,
+  stutter, cut-off word or restart is still in the clip; or the clip as a whole delivers no feeling (satisfaction,
+  inspiration, motivation) and wouldn't make a viewer want to like, share, reflect or act.
 Swearing, bluntness and opinions are fine. problems: each issue, specific. fix: how to re-cut it (what to keep, and
 whether visual context must be shown), or "" if it works."""
     cmd = ['claude', '-p', prompt, '--output-format', 'json', '--tools', 'Read', '--allowedTools', 'Read', '--no-session-persistence',
@@ -1382,6 +1451,8 @@ Hook: "{d['hook']}"
 Caption words (index:word): {caption_tokens(row['id'])}
 On-screen inserts: {inserts_text(row)}
 
+Top priority (Matt, 2026-11-29): the first 3-5 seconds must open a loop and make a stranger curious, with no filler
+or wasted moment; remove every um, uh, stutter, cut-off word ("We-") and restart (the caption words are verbatim).
 Rules (Matt): never start mid-sentence or cut a sentence off; cut only filler, repeats, false starts and asides when
 what's left is one natural, continuous thought; never remove context the clip depends on (keep any insert that kept
 lines react to; it fills the frame like every other shot). Open on the strongest whole sentence, never on a link word

@@ -170,6 +170,14 @@ for s, e in segs:
         final.append([last, a_ + HEAD])
         last = b_ - TAIL
     final.append([last, e])
+# Matt, 2026-11-29: "there cannot be a frame of waste" in the first seconds. The clip opens on Andy's first sound:
+# silence in front of it is cut to 0.05 s (not inside an insert, whose own picture carries the opening).
+if final and not in_insert(final[0][0]):
+    i, i_end = int(final[0][0] * 100), min(n, int(final[0][1] * 100))
+    while i < i_end and quiet[i]:
+        i += 1
+    if i < i_end:
+        final[0][0] = max(final[0][0], i / 100 - 0.05)
 # Chay: piece edges within 0.07 s of a show camera cut snap onto that cut, so no stray frame of the other camera
 # flashes. Only where the moved stretch is silent, so no sound is ever clipped.
 for p_ in final:
